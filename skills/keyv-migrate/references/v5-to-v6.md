@@ -155,6 +155,7 @@ A string, `{ uri }`, or anything else Keyv can't use as a store also ends up in 
 - **`checkExpired`** is a new option, `true` by default. It drops expired entries on read, even if the backend returns them. Keep it on for data migrated from SQLite (see [stored-data.md](stored-data.md)).
 - **Stats** count per key, so `getMany(['a', 'b'])` records two hits or misses. A failed read counts as an error, not a miss. `KeyvStats` has `hits`, `misses`, `sets`, `deletes`, `errors`, per-key maps such as `hitKeys`, and `reset()`. The v5 methods `hit()`, `miss()`, `set()`, `delete()`, and `hitsOrMisses()` are gone.
 - **`sanitize`** is a new option that cleans keys and namespaces. It is off by default.
+- **`batchConcurrency`** is a new option, 10 by default. When a store has no native batch method, `getMany`/`setMany`/`hasMany`/`deleteMany` run as limited-concurrency single-key requests instead of a serial queue. Results keep input order; one failed key only fills its own position (`undefined` for reads, `false` otherwise) and emits one `error`. Invalid values fall back to 10. The same option exists on `KeyvBridgeAdapter`.
 - **`createKeyv`** in `keyv` builds a Keyv over a `KeyvMemoryAdapter` with serialization off. Adapter packages export their own `createKeyv`.
 - **Detection helpers.** `detectKeyv`, `detectKeyvStorage`, `detectKeyvCompression`, `detectKeyvSerialization`, and `detectKeyvEncryption` are new. No published v5 had `isKeyv`.
 

@@ -234,4 +234,11 @@ export type KeyvOptions = {
 	 * @default true
 	 */
 	checkExpired?: boolean;
+	/**
+	 * Maximum number of single-key requests in flight when an adapter has no native batch method
+	 * and `getMany`/`setMany`/`hasMany`/`deleteMany` fall back to single operations. The limit
+	 * prevents a large batch from exhausting a small client connection pool.
+	 * @default 10
+	 */
+	batchConcurrency?: number;
 };

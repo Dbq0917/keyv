@@ -1,6 +1,61 @@
 import { KeyvHooks, type KeyvValue } from "./types/keyv.js";
 
 /**
+ * Default cap on the number of in-flight requests a batch fallback sends to a store that has
+ * no native batch method. It keeps a large batch from exhausting a small client connection pool.
+ */
+export const defaultBatchConcurrency = 10;
+
+/**
+ * Resolve a caller-provided batch concurrency limit to a positive integer. Non-finite or smaller
+ * than one values fall back to {@link defaultBatchConcurrency}.
+ *
+ * @param concurrency - Requested limit, or `undefined` for the default
+ * @returns A positive integer limit
+ */
+export function resolveBatchConcurrency(concurrency?: number): number {
+	return typeof concurrency === "number" && Number.isFinite(concurrency) && concurrency >= 1
+		? Math.floor(concurrency)
+		: defaultBatchConcurrency;
+}
+
+/**
+ * Run `worker` on every item with a cap on in-flight calls. Results keep the same index as their
+ * item, so callers can never read a value from the wrong position. A rejected worker is not
+ * retried and does not stop the other items; the caller handles each rejection inside `worker`.
+ *
+ * @param items - Items to process
+ * @param concurrency - Maximum number of workers in flight at one time
+ * @param worker - Async operation for one item
+ * @returns One result per item, in the same order as `items`
+ */
+export async function mapWithConcurrency<Item, Result>(
+	items: Item[],
+	concurrency: number,
+	worker: (item: Item, index: number) => Promise<Result>,
+): Promise<Result[]> {
+	const limit = resolveBatchConcurrency(concurrency);
+	const results = new Array<Result>(items.length);
+	let nextIndex = 0;
+
+	const runSlot = async (): Promise<void> => {
+		while (nextIndex < items.length) {
+			const index = nextIndex++;
+			results[index] = await worker(items[index], index);
+		}
+	};
+
+	const slotCount = Math.min(limit, items.length);
+	const slots: Array<Promise<void>> = [];
+	for (let slot = 0; slot < slotCount; slot++) {
+		slots.push(runSlot());
+	}
+
+	await Promise.all(slots);
+	return results;
+}
+
+/**
  * Check whether a deserialized entry has expired based on its `expires` timestamp.
  */
 export function isDataExpired<Value>(data: KeyvValue<Value>): boolean {

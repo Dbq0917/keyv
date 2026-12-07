@@ -27,9 +27,12 @@ import {
 import {
 	buildDeprecatedHooks,
 	calculateExpires,
+	defaultBatchConcurrency,
 	deleteExpiredKeys,
 	deprecatedHookAliases,
 	isDataExpired,
+	mapWithConcurrency,
+	resolveBatchConcurrency,
 	resolveTtl,
 	returnsPromise,
 	toStoreExpires,
@@ -78,6 +81,8 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 		this.initSanitize(mergedOptions);
 		this.initNamespace(mergedOptions.namespace);
 		this.initStats(mergedOptions);
+		// Resolve before setStore so the value is propagated to a wrapped KeyvBridgeAdapter.
+		this._batchConcurrency = resolveBatchConcurrency(mergedOptions.batchConcurrency);
 
 		if (mergedOptions.store) {
 			this.setStore(mergedOptions.store);
@@ -137,6 +142,12 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	 * native expiry is coarse or lazily swept (e.g. Memcached, DynamoDB).
 	 */
 	private _checkExpired = true;
+
+	/**
+	 * Cap on in-flight single-key requests when an adapter falls back from a batch call to
+	 * single operations. Keeps a large batch from exhausting a small connection pool.
+	 */
+	private _batchConcurrency = defaultBatchConcurrency;
 
 	/**
 	 * Get the current storage adapter.
@@ -293,6 +304,27 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	}
 
 	/**
+	 * Gets the cap on in-flight single-key requests used by batch methods when the resolved
+	 * adapter has no native batch operation.
+	 * @returns {number} The maximum number of single-key requests in flight.
+	 */
+	public get batchConcurrency(): number {
+		return this._batchConcurrency;
+	}
+
+	/**
+	 * Sets the batch fallback concurrency limit. Invalid values resolve to the default. The value
+	 * is propagated to a wrapped {@link KeyvBridgeAdapter}, which performs the same fallbacks.
+	 * @param {number} concurrency The maximum number of single-key requests in flight.
+	 */
+	public set batchConcurrency(concurrency: number) {
+		this._batchConcurrency = resolveBatchConcurrency(concurrency);
+		if (this._store instanceof KeyvBridgeAdapter) {
+			this._store.batchConcurrency = this._batchConcurrency;
+		}
+	}
+
+	/**
 	 * Resolves a store to a fully-compliant KeyvStorageAdapter:
 	 * 1. If the store declares the v6 `capabilities.expires` contract, use it directly (this takes
 	 *    precedence over structural detection, so a full adapter whose async methods aren't written
@@ -357,6 +389,10 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	 */
 	public setStore(store: KeyvStorageAdapter | KeyvMapAny): void {
 		this._store = this.resolveStore(store);
+		if (this._store instanceof KeyvBridgeAdapter) {
+			this._store.batchConcurrency = this._batchConcurrency;
+		}
+
 		if (typeof this._store.on === "function") {
 			this._store.on(KeyvEvents.ERROR, (error: KeyvAny) => this.emit(KeyvEvents.ERROR, error));
 		}
@@ -442,10 +478,12 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	}
 
 	/**
-	 * Reads many keys from the store, preferring its native `getMany` and falling back to parallel
-	 * single `get`s when an adapter does not implement it. A directly-used v6 adapter is not
-	 * structurally required to provide `getMany` (the bridge and memory adapters always do), so
-	 * this keeps `getMany`/`getManyRaw` working regardless of the resolved adapter.
+	 * Reads many keys from the store, preferring its native `getMany` and falling back to
+	 * concurrency-limited single `get`s when an adapter does not implement it. A directly-used v6
+	 * adapter is not structurally required to provide `getMany` (the bridge and memory adapters
+	 * always do), so this keeps `getMany`/`getManyRaw` working regardless of the resolved adapter.
+	 * In the fallback, a failed key yields `undefined` at its own position and emits one error; the
+	 * other keys still resolve, so the result order always matches the input order.
 	 * @param keys - the keys to read
 	 * @returns the raw store results in the same order as `keys`
 	 */
@@ -456,7 +494,15 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 			return this._store.getMany<Value>(keys);
 		}
 
-		return Promise.all(keys.map(async (key) => this._store.get<Value>(key)));
+		return mapWithConcurrency(keys, this._batchConcurrency, async (key) => {
+			try {
+				return await this._store.get<Value>(key);
+			} catch (error) {
+				this.emit(KeyvEvents.ERROR, error);
+				this.emitTelemetry(KeyvEvents.STAT_ERROR, key);
+				return undefined as KeyvStorageGetResult<Value | undefined>;
+			}
+		});
 	}
 
 	/**

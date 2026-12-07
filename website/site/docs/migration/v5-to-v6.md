@@ -55,6 +55,7 @@ Keyv v6 is the current stable release, starting with 6.1.0. This guide covers th
   - [Encryption Adapters](#encryption-adapters)
   - [New Identification Functions](#new-identification-functions)
   - [Memory Adapter](#memory-adapter)
+  - [Bounded Batch Fallbacks](#bounded-batch-fallbacks)
 
 ---
 
@@ -1099,6 +1100,33 @@ if (capabilities.store === 'mapLike') {
   console.log('This store will use KeyvMemoryAdapter');
 }
 ```
+
+---
+
+### Bounded Batch Fallbacks
+
+When a store has no native `getMany`, `setMany`, `hasMany`, or `deleteMany`, Keyv v6 runs the batch as limited-concurrency single-key requests instead of one serial request queue. The new `batchConcurrency` option sets the maximum number of single-key requests in flight at one time. The default value is 10.
+
+```javascript
+// Allow at most 25 single-key requests in flight during a batch fallback.
+const keyv = new Keyv({ store: legacyStore, batchConcurrency: 25 });
+```
+
+The same option exists on `KeyvBridgeAdapter` for stores you wrap directly:
+
+```javascript
+import { KeyvBridgeAdapter } from 'keyv';
+
+const adapter = new KeyvBridgeAdapter(legacyStore, { batchConcurrency: 25 });
+```
+
+The guarantees are:
+
+- Results keep the same order as the input keys. Each result stays at the position of its own key.
+- A failed key affects only its own position. Reads resolve to `undefined`, writes and checks resolve to `false`, and Keyv emits one `error` event for the failure. The other keys still complete.
+- The number of in-flight requests never exceeds `batchConcurrency`, so a large batch cannot exhaust a small client connection pool.
+
+An invalid value (zero, a negative number, or a non-finite number) falls back to the default of 10.
 
 ---
 

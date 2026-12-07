@@ -1,11 +1,66 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
 	calculateExpires,
+	defaultBatchConcurrency,
 	isDataExpired,
+	mapWithConcurrency,
+	resolveBatchConcurrency,
 	resolveTtl,
 	toStoreExpires,
 	ttlFromExpires,
 } from "../src/utils.js";
+
+describe("resolveBatchConcurrency", () => {
+	test("should keep a positive finite integer and floor a fractional value", () => {
+		expect(resolveBatchConcurrency(3)).toBe(3);
+		expect(resolveBatchConcurrency(2.9)).toBe(2);
+	});
+
+	test("should fall back to the default for missing or invalid values", () => {
+		expect(resolveBatchConcurrency(undefined)).toBe(defaultBatchConcurrency);
+		expect(resolveBatchConcurrency(0)).toBe(defaultBatchConcurrency);
+		expect(resolveBatchConcurrency(-5)).toBe(defaultBatchConcurrency);
+		expect(resolveBatchConcurrency(Number.NaN)).toBe(defaultBatchConcurrency);
+		expect(resolveBatchConcurrency(Number.POSITIVE_INFINITY)).toBe(defaultBatchConcurrency);
+	});
+});
+
+describe("mapWithConcurrency", () => {
+	test("should never run more workers than the limit and keep result positions aligned", async () => {
+		let inFlight = 0;
+		let peakInFlight = 0;
+		const limit = 3;
+		const items = Array.from({ length: 10 }, (_, index) => index);
+
+		const results = await mapWithConcurrency(items, limit, async (item) => {
+			inFlight++;
+			peakInFlight = Math.max(peakInFlight, inFlight);
+			await Promise.resolve();
+			inFlight--;
+			return item * 10;
+		});
+
+		expect(peakInFlight).toBeLessThanOrEqual(limit);
+		expect(results).toEqual(items.map((item) => item * 10));
+	});
+
+	test("should resolve empty input without calling the worker", async () => {
+		const worker = vi.fn();
+		const results = await mapWithConcurrency([], 4, worker);
+		expect(results).toEqual([]);
+		expect(worker).not.toHaveBeenCalled();
+	});
+
+	test("should process a batch smaller than the limit with one worker per item", async () => {
+		const started: number[] = [];
+		const results = await mapWithConcurrency([1, 2], 10, async (item) => {
+			started.push(item);
+			return item + 1;
+		});
+		expect(results).toEqual([2, 3]);
+		expect(started).toHaveLength(2);
+	});
+});
 
 describe("isDataExpired", () => {
 	test("should detect expired, non-expired, and undefined expiry correctly", () => {

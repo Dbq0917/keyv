@@ -1616,3 +1616,97 @@ describe("storage adapter expiry negotiation", () => {
 		expect(await keyv.has(["a", "c"])).toEqual([true, false]);
 	});
 });
+
+describe("batch fallback concurrency", () => {
+	test("caps in-flight getMany fallback requests at batchConcurrency", async () => {
+		const keys = Array.from({ length: 7 }, (_, index) => `key${index}`);
+		const release: Array<() => void> = [];
+		const gates = keys.map(() => new Promise<void>((resolve) => release.push(resolve)));
+		let inFlight = 0;
+		let peakInFlight = 0;
+		const adapter = {
+			namespace: undefined as string | undefined,
+			capabilities: { expires: true },
+			async get() {
+				inFlight++;
+				peakInFlight = Math.max(peakInFlight, inFlight);
+				await gates.shift();
+				inFlight--;
+				return { value: "v" };
+			},
+			async set() {
+				return true;
+			},
+			async delete() {
+				return true;
+			},
+			async clear() {},
+			async has() {
+				return true;
+			},
+			on() {},
+			// Intentionally no getMany, so Keyv.storeGetMany takes the bounded fallback.
+		};
+		// biome-ignore lint/suspicious/noExplicitAny: test stub adapter
+		const keyv = new Keyv({ store: adapter as any, batchConcurrency: 2 });
+
+		const pending = keyv.getMany(keys);
+		// Keyv runs hooks and serialization setup before the store calls, so wait a macrotask.
+		await delay(0);
+		expect(peakInFlight).toBe(2);
+		expect(inFlight).toBe(2);
+
+		for (const resolve of release) {
+			resolve();
+		}
+
+		await expect(pending).resolves.toEqual(keys.map(() => "v"));
+		expect(peakInFlight).toBe(2);
+	});
+
+	test("isolates a failed get to its own position and counts it as an error", async () => {
+		const adapter = {
+			namespace: undefined as string | undefined,
+			capabilities: { expires: true },
+			async get(key: string) {
+				if (key === "bad") {
+					throw new Error("single key failure");
+				}
+
+				return key === "missing" ? undefined : { value: `value:${key}` };
+			},
+			async set() {
+				return true;
+			},
+			async delete() {
+				return true;
+			},
+			async clear() {},
+			async has() {
+				return true;
+			},
+			on() {},
+			// Intentionally no getMany, so one rejected get must not fail the whole batch.
+		};
+		// biome-ignore lint/suspicious/noExplicitAny: test stub adapter
+		const keyv = new Keyv({ store: adapter as any, batchConcurrency: 2, stats: true });
+		const errors: unknown[] = [];
+		keyv.on(KeyvEvents.ERROR, (error: unknown) => errors.push(error));
+
+		const result = await keyv.getMany(["a", "bad", "missing", "b"]);
+
+		expect(result).toEqual(["value:a", undefined, undefined, "value:b"]);
+		expect(errors).toHaveLength(1);
+		expect(keyv.stats.errors).toBe(1);
+		// The failed key and the absent key both surface as undefined and count as misses.
+		expect(keyv.stats.misses).toBe(2);
+		expect(keyv.stats.hits).toBe(2);
+	});
+
+	test("defaults an invalid batchConcurrency option to the built-in limit", () => {
+		const keyv = new Keyv({ batchConcurrency: 0 });
+		expect(keyv.batchConcurrency).toBe(10);
+		keyv.batchConcurrency = Number.NaN;
+		expect(keyv.batchConcurrency).toBe(10);
+	});
+});

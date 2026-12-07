@@ -11,7 +11,12 @@ import {
 	KeyvEvents,
 	type KeyvStorageEntry,
 } from "../types/keyv.js";
-import { isDataExpired, ttlFromExpires } from "../utils.js";
+import {
+	isDataExpired,
+	mapWithConcurrency,
+	resolveBatchConcurrency,
+	ttlFromExpires,
+} from "../utils.js";
 
 /**
  * Configuration options for KeyvBridgeAdapter.
@@ -26,6 +31,12 @@ export type KeyvBridgeAdapterOptions = {
 	 * The separator between the namespace and the key. Defaults to `::`.
 	 */
 	namespaceSeparator?: string;
+	/**
+	 * Maximum number of single-key requests in flight when the wrapped store has no native batch
+	 * method and a getMany/setMany/hasMany/deleteMany call falls back to single operations.
+	 * Defaults to 10. Values below one or non-finite values use the default.
+	 */
+	batchConcurrency?: number;
 };
 
 /**
@@ -96,6 +107,7 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 	private _store: KeyvBridgeStore;
 	private _namespace?: string;
 	private _namespaceSeparator = "::";
+	private _batchConcurrency: number;
 	private readonly _capabilities: KeyvStorageCapability;
 	/**
 	 * Whether the wrapped store manages its own namespace (exposes a `namespace` property).
@@ -128,6 +140,8 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 		if (options?.namespace) {
 			this._namespace = options.namespace;
 		}
+
+		this._batchConcurrency = resolveBatchConcurrency(options?.batchConcurrency);
 
 		if (this._storeHandlesNamespace) {
 			if (options?.namespace === undefined) {
@@ -180,6 +194,20 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 	 */
 	public set namespaceSeparator(separator: string) {
 		this._namespaceSeparator = separator;
+	}
+
+	/**
+	 * Gets the maximum number of single-key requests in flight during a batch fallback.
+	 */
+	public get batchConcurrency(): number {
+		return this._batchConcurrency;
+	}
+
+	/**
+	 * Sets the batch fallback concurrency limit. Invalid values keep the default.
+	 */
+	public set batchConcurrency(concurrency: number) {
+		this._batchConcurrency = resolveBatchConcurrency(concurrency);
 	}
 
 	/**
@@ -288,13 +316,17 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			return values;
 		}
 
-		const values: Array<KeyvStorageGetResult<T | undefined>> = [];
-		for (const key of keys) {
-			const data = await this.get<T>(key);
-			values.push(data as KeyvStorageGetResult<T | undefined>);
-		}
-
-		return values;
+		// No native getMany: bound the in-flight single gets so a large batch cannot exhaust the
+		// client's connection pool. Each slot writes its own index, so positions always match keys.
+		return mapWithConcurrency(keys, this._batchConcurrency, async (key) => {
+			try {
+				return await this.get<T>(key);
+			} catch (error) {
+				// One failed key yields an absent value at its own position; the batch continues.
+				this.emit(KeyvEvents.ERROR, error);
+				return undefined as KeyvStorageGetResult<T | undefined>;
+			}
+		});
 	}
 
 	/**
@@ -374,12 +406,14 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			});
 		}
 
-		const results: boolean[] = [];
-		for (const entry of entries) {
-			results.push(await this.set(entry.key, entry.value, entry.expires));
-		}
-
-		return results;
+		return mapWithConcurrency(entries, this._batchConcurrency, async (entry) => {
+			try {
+				return await this.set(entry.key, entry.value, entry.expires);
+			} catch (error) {
+				this.emit(KeyvEvents.ERROR, error);
+				return false;
+			}
+		});
 	}
 
 	/**
@@ -412,12 +446,14 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			return this._store.hasMany?.(prefixedKeys) ?? [];
 		}
 
-		const results: boolean[] = [];
-		for (const key of keys) {
-			results.push(await this.has(key));
-		}
-
-		return results;
+		return mapWithConcurrency(keys, this._batchConcurrency, async (key) => {
+			try {
+				return await this.has(key);
+			} catch (error) {
+				this.emit(KeyvEvents.ERROR, error);
+				return false;
+			}
+		});
 	}
 
 	/**
@@ -445,19 +481,15 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			return Array.isArray(result) ? result : keys.map(() => result);
 		}
 
-		const results: boolean[] = [];
-		for (const key of keys) {
+		return mapWithConcurrency(keys, this._batchConcurrency, async (key) => {
 			try {
 				const keyPrefix = this.getKeyPrefix(key, this._namespace);
-				const result = await this._store.delete(keyPrefix);
-				results.push(result);
+				return await this._store.delete(keyPrefix);
 			} catch (error) {
 				this.emit(KeyvEvents.ERROR, error);
-				results.push(false);
+				return false;
 			}
-		}
-
-		return results;
+		});
 	}
 
 	/**

@@ -799,3 +799,166 @@ describe("KeyvBridgeAdapter - namespace-managing store", () => {
 		expect(await keyvB.get("k")).toBeUndefined();
 	});
 });
+
+describe("KeyvBridgeAdapter - Bounded batch fallbacks", () => {
+	test("defaults the batch concurrency and resolves invalid values to the default", () => {
+		const bridge = new KeyvBridgeAdapter(createMinimalStore());
+		expect(bridge.batchConcurrency).toBe(10);
+
+		const limited = new KeyvBridgeAdapter(createMinimalStore(), { batchConcurrency: 4 });
+		expect(limited.batchConcurrency).toBe(4);
+
+		limited.batchConcurrency = 0;
+		expect(limited.batchConcurrency).toBe(10);
+		limited.batchConcurrency = Number.NaN;
+		expect(limited.batchConcurrency).toBe(10);
+		limited.batchConcurrency = 6;
+		expect(limited.batchConcurrency).toBe(6);
+	});
+
+	test("caps in-flight getMany fallback requests at the configured limit", async () => {
+		const keys = Array.from({ length: 9 }, (_, index) => `key${index}`);
+		const release: Array<() => void> = [];
+		const gates = keys.map(() => new Promise<void>((resolve) => release.push(resolve)));
+		let inFlight = 0;
+		let peakInFlight = 0;
+		const store: KeyvBridgeStore = {
+			get: vi.fn(async () => {
+				inFlight++;
+				peakInFlight = Math.max(peakInFlight, inFlight);
+				await gates.shift();
+				inFlight--;
+				return "value";
+			}),
+			set: vi.fn(),
+			delete: vi.fn(),
+			clear: vi.fn(),
+		};
+		const bridge = new KeyvBridgeAdapter(store, { batchConcurrency: 3 });
+
+		const pending = bridge.getMany(keys);
+		await Promise.resolve();
+		expect(peakInFlight).toBe(3);
+		expect(inFlight).toBe(3);
+
+		for (const resolve of release) {
+			resolve();
+		}
+
+		await expect(pending).resolves.toEqual(keys.map(() => "value"));
+		expect(peakInFlight).toBe(3);
+	});
+
+	test("keeps getMany positions aligned and isolates a failed key to its own position", async () => {
+		const failure = new Error("boom");
+		const store: KeyvBridgeStore = {
+			get: vi.fn(async (key: string) => {
+				if (key === "bad") {
+					throw failure;
+				}
+
+				return key === "missing" ? undefined : `value:${key}`;
+			}),
+			set: vi.fn(),
+			delete: vi.fn(),
+			clear: vi.fn(),
+		};
+		const bridge = new KeyvBridgeAdapter(store, { batchConcurrency: 2 });
+		const errors: unknown[] = [];
+		bridge.on(KeyvEvents.ERROR, (error: unknown) => errors.push(error));
+
+		const result = await bridge.getMany(["a", "bad", "missing", "b"]);
+
+		// A failure or missing key never shifts a later value into the wrong position.
+		expect(result).toEqual(["value:a", undefined, undefined, "value:b"]);
+		expect(errors).toEqual([failure]);
+	});
+
+	test("isolates setMany and hasMany fallback failures without dropping the other positions", async () => {
+		const store: KeyvBridgeStore = {
+			get: vi.fn(async (key: string) => key !== "missing"),
+			set: vi.fn(async (key: string) => {
+				if (key === "bad-set") {
+					throw new Error("set failed");
+				}
+			}),
+			delete: vi.fn(),
+			clear: vi.fn(),
+		};
+		const bridge = new KeyvBridgeAdapter(store, { batchConcurrency: 2 });
+		const errors: unknown[] = [];
+		bridge.on(KeyvEvents.ERROR, (error: unknown) => errors.push(error));
+
+		const setResults = await bridge.setMany([
+			{ key: "ok-1", value: 1 },
+			{ key: "bad-set", value: 2 },
+			{ key: "ok-2", value: 3 },
+		]);
+		expect(setResults).toEqual([true, false, true]);
+
+		// The has() fallback reads through get(): an undefined result means the key is absent.
+		store.get = vi.fn(async (key: string) => (key === "missing" ? undefined : "present"));
+		const hasResults = await bridge.hasMany(["present", "missing"]);
+		expect(hasResults).toEqual([true, false]);
+
+		// A read failure on one key must only turn that key's result to false.
+		store.get = vi.fn(async (key: string) => {
+			if (key === "broken") {
+				throw new Error("has failed");
+			}
+
+			return "present";
+		});
+		const failedHasResults = await bridge.hasMany(["ok", "broken"]);
+		expect(failedHasResults).toEqual([true, false]);
+		expect(errors).toHaveLength(2);
+	});
+
+	test("caps deleteMany fallback requests while returning one result per key", async () => {
+		const release: Array<() => void> = [];
+		const gates: Array<Promise<void>> = [];
+		for (let index = 0; index < 5; index++) {
+			gates.push(new Promise<void>((resolve) => release.push(resolve)));
+		}
+
+		let inFlight = 0;
+		let peakInFlight = 0;
+		const store: KeyvBridgeStore = {
+			get: vi.fn(),
+			set: vi.fn(),
+			delete: vi.fn(async () => {
+				inFlight++;
+				peakInFlight = Math.max(peakInFlight, inFlight);
+				await gates.shift();
+				inFlight--;
+				return true;
+			}),
+			clear: vi.fn(),
+		};
+		const bridge = new KeyvBridgeAdapter(store, { batchConcurrency: 2 });
+
+		const pending = bridge.deleteMany(["k1", "k2", "k3", "k4", "k5"]);
+		await Promise.resolve();
+		expect(peakInFlight).toBe(2);
+
+		for (const resolve of release) {
+			resolve();
+		}
+
+		await expect(pending).resolves.toEqual([true, true, true, true, true]);
+		expect(peakInFlight).toBe(2);
+	});
+
+	test("propagates the Keyv batchConcurrency option to the wrapped bridge", () => {
+		const keyv = new Keyv({
+			store: createMinimalStore(),
+			batchConcurrency: 7,
+		});
+		expect(keyv.batchConcurrency).toBe(7);
+		expect((keyv.store as KeyvBridgeAdapter).batchConcurrency).toBe(7);
+
+		keyv.batchConcurrency = 3;
+		expect(keyv.batchConcurrency).toBe(3);
+		expect((keyv.store as KeyvBridgeAdapter).batchConcurrency).toBe(3);
+	});
+});

@@ -51,6 +51,7 @@ There are a few existing modules similar to Keyv, however Keyv is different beca
   - [.compression](#compression-1)
   - [.encryption](#encryption-1)
   - [.checkExpired](#checkexpired)
+  - [.batchConcurrency](#batchconcurrency)
   - [.stats](#stats)
   - [.sanitize](#sanitize)
   - [Keyv Instance](#keyv-instance)
@@ -892,6 +893,13 @@ Default: `true`
 
 When `true` (default), Keyv checks expiry at its own layer on `get`/`getMany`/`has`/`hasMany` in addition to the storage adapter. Set to `false` to trust the storage adapter alone. See [.checkExpired](#checkexpired) for details.
 
+## options.batchConcurrency
+
+Type: `Number`<br />
+Default: `10`
+
+Maximum number of single-key requests in flight when the resolved adapter has no native batch method and `getMany`, `setMany`, `hasMany`, or `deleteMany` falls back to single operations. The limit keeps a large batch from exhausting a small client connection pool. Results stay aligned with the input order, and a failed key affects only its own position. Invalid values (zero, negative, or non-finite) use the default. The same option is available on `KeyvBridgeAdapter`.
+
 # Keyv Instance
 
 Keys must always be strings. Values can be of any type.
@@ -1144,6 +1152,21 @@ console.log(keyv.checkExpired); // true (default)
 
 const trusting = new Keyv({ checkExpired: false });
 console.log(trusting.checkExpired); // false
+```
+
+## .batchConcurrency
+
+Type: `Number`<br />
+Default: `10`
+
+The cap on in-flight single-key requests when a batch method falls back to single operations because the adapter has no native `getMany`, `setMany`, `hasMany`, or `deleteMany`. Set the value through the `batchConcurrency` constructor option or assign it directly; Keyv propagates the value to a wrapped `KeyvBridgeAdapter`. An invalid value resolves to the default.
+
+```js
+const keyv = new Keyv({ store: legacyStore, batchConcurrency: 25 });
+console.log(keyv.batchConcurrency); // 25
+
+keyv.batchConcurrency = 5;
+console.log(keyv.batchConcurrency); // 5
 ```
 
 ## .stats
