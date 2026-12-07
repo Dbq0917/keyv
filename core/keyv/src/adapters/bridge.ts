@@ -12,6 +12,14 @@ import {
 	type KeyvStorageEntry,
 } from "../types/keyv.js";
 import { isDataExpired, ttlFromExpires } from "../utils.js";
+import {
+	buildKeyPrefix,
+	defaultNamespaceSeparator,
+	type KeyPrefixData,
+	parseKeyPrefix,
+} from "./namespace-prefix.js";
+
+export type { KeyPrefixData } from "./namespace-prefix.js";
 
 /**
  * Configuration options for KeyvBridgeAdapter.
@@ -66,16 +74,6 @@ export type KeyvBridgeStore = {
 };
 
 /**
- * Data structure returned when parsing a prefixed key.
- */
-export type KeyPrefixData = {
-	/** The namespace extracted from the key, if present */
-	namespace?: string;
-	/** The key without the namespace prefix */
-	key: string;
-};
-
-/**
  * A bridge storage adapter for Keyv that wraps any promise-based store.
  *
  * This class provides a unified interface for using various async stores
@@ -95,7 +93,7 @@ export type KeyPrefixData = {
 export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 	private _store: KeyvBridgeStore;
 	private _namespace?: string;
-	private _namespaceSeparator = "::";
+	private _namespaceSeparator = defaultNamespaceSeparator;
 	private readonly _capabilities: KeyvStorageCapability;
 	/**
 	 * Whether the wrapped store manages its own namespace (exposes a `namespace` property).
@@ -213,11 +211,7 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			return key;
 		}
 
-		if (namespace) {
-			return `${namespace}${this._namespaceSeparator}${key}`;
-		}
-
-		return key;
+		return buildKeyPrefix(key, namespace, this._namespaceSeparator);
 	}
 
 	/**
@@ -226,14 +220,7 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 	 * @returns An object containing the namespace (if present) and the original key
 	 */
 	public getKeyPrefixData(key: string): KeyPrefixData {
-		if (this._namespace && key.startsWith(`${this._namespace}${this._namespaceSeparator}`)) {
-			return {
-				namespace: this._namespace,
-				key: key.slice(this._namespace.length + this._namespaceSeparator.length),
-			};
-		}
-
-		return { key };
+		return parseKeyPrefix(key, this._namespace, this._namespaceSeparator);
 	}
 
 	/**

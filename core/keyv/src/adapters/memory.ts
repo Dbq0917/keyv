@@ -9,6 +9,14 @@ import {
 	type KeyvStorageEntry,
 } from "../types/keyv.js";
 import { ttlFromExpires } from "../utils.js";
+import {
+	buildKeyPrefix,
+	defaultNamespaceSeparator,
+	type KeyPrefixData,
+	parseKeyPrefix,
+} from "./namespace-prefix.js";
+
+export type { KeyPrefixData } from "./namespace-prefix.js";
 
 /**
  * The longest delay Node.js timers accept, about 24.8 days. Node runs a timer with a longer
@@ -132,16 +140,6 @@ function isShardedStore(store: KeyvMapType): store is KeyvShardedMapType {
 }
 
 /**
- * Data structure returned when parsing a prefixed key.
- */
-export type KeyPrefixData = {
-	/** The namespace extracted from the key, if present */
-	namespace?: string;
-	/** The key without the namespace prefix */
-	key: string;
-};
-
-/**
  * An in-memory storage adapter for Keyv that wraps any Map-like object.
  *
  * This class provides a unified interface for using various Map-like stores
@@ -163,7 +161,7 @@ export type KeyPrefixData = {
 export class KeyvMemoryAdapter extends Hookified implements KeyvStorageAdapter {
 	private _store: KeyvMapType;
 	private _namespace?: string;
-	private _namespaceSeparator = "::";
+	private _namespaceSeparator = defaultNamespaceSeparator;
 	private readonly _capabilities: KeyvStorageCapability;
 
 	/**
@@ -281,11 +279,7 @@ export class KeyvMemoryAdapter extends Hookified implements KeyvStorageAdapter {
 	 * @returns The prefixed key if namespace is provided, otherwise the original key
 	 */
 	public getKeyPrefix(key: string, namespace?: string) {
-		if (namespace) {
-			return `${namespace}${this._namespaceSeparator}${key}`;
-		}
-
-		return key;
+		return buildKeyPrefix(key, namespace, this._namespaceSeparator);
 	}
 
 	/**
@@ -293,15 +287,8 @@ export class KeyvMemoryAdapter extends Hookified implements KeyvStorageAdapter {
 	 * @param key - The prefixed key to parse
 	 * @returns An object containing the namespace (if present) and the original key
 	 */
-	public getKeyPrefixData(key: string) {
-		if (this._namespace && key.startsWith(`${this._namespace}${this._namespaceSeparator}`)) {
-			return {
-				namespace: this._namespace,
-				key: key.slice(this._namespace.length + this._namespaceSeparator.length),
-			};
-		}
-
-		return { key };
+	public getKeyPrefixData(key: string): KeyPrefixData {
+		return parseKeyPrefix(key, this._namespace, this._namespaceSeparator);
 	}
 
 	/**

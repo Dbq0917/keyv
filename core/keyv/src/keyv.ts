@@ -43,6 +43,16 @@ import {
  */
 const emptiedNamespace = "keyv-sanitized";
 
+/**
+ * The hooks fired by a read, and whether telemetry is emitted before the after hook. Raw
+ * reads report a hit before the after hook, while ordinary reads fire the after hook first.
+ */
+type ReadHooks = {
+	before: string;
+	after: string;
+	telemetryBeforeAfter: boolean;
+};
+
 export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	/**
 	 * Keyv Constructor
@@ -394,51 +404,15 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	public async get<Value = GenericValue>(
 		key: string | string[],
 	): Promise<Value | undefined | Array<Value | undefined>> {
-		const isArray = Array.isArray(key);
-
-		if (isArray) {
+		if (Array.isArray(key)) {
 			return this.getMany<Value>(key as string[]);
 		}
 
-		key = this._sanitize.enabled ? this._sanitize.cleanKey(key as string) : (key as string);
-		if (key === "") {
-			return undefined;
-		}
-
-		await this.hookWithDeprecated(KeyvHooks.BEFORE_GET, { key });
-		// biome-ignore lint/suspicious/noImplicitAnyLet: need to fix
-		let rawData;
-		try {
-			rawData = await this._store.get<Value>(key as string);
-		} catch (error) {
-			this.emit(KeyvEvents.ERROR, error);
-			this.emitTelemetry(KeyvEvents.STAT_ERROR, key as string);
-			await this.hookWithDeprecated(KeyvHooks.AFTER_GET, { key, value: undefined });
-			return undefined;
-		}
-
-		let data: KeyvValue<Value> | undefined;
-		if (this._checkExpired) {
-			[data] = await this.decodeWithExpire<Value>(key as string, rawData);
-		} else {
-			data = await this.decode<Value>(rawData);
-		}
-
-		if (data === undefined) {
-			await this.hookWithDeprecated(KeyvHooks.AFTER_GET, {
-				key,
-				value: undefined,
-			});
-			this.emitTelemetry(KeyvEvents.STAT_MISS, key as string);
-			return undefined;
-		}
-
-		await this.hookWithDeprecated(KeyvHooks.AFTER_GET, {
-			key,
-			value: data,
-		});
-		this.emitTelemetry(KeyvEvents.STAT_HIT, key as string);
-		return data.value;
+		return this.readOne<Value, Value | undefined>(
+			key as string,
+			this.getHooksConfig(false),
+			(data) => data.value,
+		);
 	}
 
 	/**
@@ -457,6 +431,178 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 		}
 
 		return Promise.all(keys.map(async (key) => this._store.get<Value>(key)));
+	}
+
+	/**
+	 * The hook pair and telemetry order of a read. Raw reads (`raw` true) emit hit telemetry
+	 * before the after hook; ordinary reads fire the after hook first.
+	 */
+	private getHooksConfig(raw: boolean): ReadHooks {
+		return raw
+			? {
+					before: KeyvHooks.BEFORE_GET_RAW,
+					after: KeyvHooks.AFTER_GET_RAW,
+					telemetryBeforeAfter: true,
+				}
+			: {
+					before: KeyvHooks.BEFORE_GET,
+					after: KeyvHooks.AFTER_GET,
+					telemetryBeforeAfter: false,
+				};
+	}
+
+	/**
+	 * The hook pair and telemetry order of a batch read. As with single reads, raw batch reads
+	 * emit telemetry before the after hook, while ordinary batch reads fire the hook first.
+	 */
+	private getManyHooksConfig(raw: boolean): ReadHooks {
+		return raw
+			? {
+					before: KeyvHooks.BEFORE_GET_MANY_RAW,
+					after: KeyvHooks.AFTER_GET_MANY_RAW,
+					telemetryBeforeAfter: true,
+				}
+			: {
+					before: KeyvHooks.BEFORE_GET_MANY,
+					after: KeyvHooks.AFTER_GET_MANY,
+					telemetryBeforeAfter: false,
+				};
+	}
+
+	/**
+	 * Cleans one key when sanitization is on, and returns it unchanged otherwise.
+	 * @param key - The key passed by the caller.
+	 * @returns The cleaned key.
+	 */
+	private cleanReadKey(key: string): string {
+		return this._sanitize.enabled ? this._sanitize.cleanKey(key) : key;
+	}
+
+	/**
+	 * Decodes raw store rows, checking expiry at this layer when enabled.
+	 * @param keys - The keys the rows were read with.
+	 * @param rawData - The raw store rows, in the same order as `keys`.
+	 * @returns One decoded envelope per row, with `undefined` for missing or expired entries.
+	 */
+	private async decodeReadRows<Value>(
+		keys: string[],
+		rawData: unknown[],
+	): Promise<Array<KeyvValue<Value> | undefined>> {
+		if (this._checkExpired) {
+			return this.decodeWithExpire<Value>(keys, rawData);
+		}
+
+		return Promise.all(rawData.map(async (row) => this.decode<Value>(row)));
+	}
+
+	/**
+	 * Emits one hit or miss event per key, matching each result by position.
+	 * @param keys - The keys that were read.
+	 * @param results - The value or raw envelope for each key, `undefined` for a miss.
+	 */
+	private emitReadTelemetry<Result>(keys: string[], results: Array<Result | undefined>): void {
+		for (let index = 0; index < keys.length; index++) {
+			this.emitTelemetry(
+				results[index] === undefined ? KeyvEvents.STAT_MISS : KeyvEvents.STAT_HIT,
+				keys[index],
+			);
+		}
+	}
+
+	/**
+	 * Runs the shared single-key read pipeline for {@link get} and {@link getRaw}: clean the
+	 * key, stop on an empty one, fire the before hook, read the store, decode, check expiry, and
+	 * report telemetry and hooks. Raw and ordinary reads keep their own order: a raw hit emits
+	 * telemetry before the after hook, while an ordinary hit fires the after hook first.
+	 * @param key - The key passed by the caller.
+	 * @param hooks - The before and after hooks and the telemetry order for this read.
+	 * @returns The value (`get`) or raw envelope (`getRaw`), or `undefined` on a miss or failure.
+	 */
+	private async readOne<Value, Result>(
+		key: string,
+		hooks: ReadHooks,
+		toResult: (data: KeyvValue<Value>) => Result,
+	): Promise<Result | undefined> {
+		key = this.cleanReadKey(key);
+		if (key === "") {
+			return undefined;
+		}
+
+		await this.hookWithDeprecated(hooks.before, { key });
+
+		let rawData: KeyvStorageGetResult<Value>;
+		try {
+			rawData = await this._store.get<Value>(key);
+		} catch (error) {
+			this.emit(KeyvEvents.ERROR, error);
+			this.emitTelemetry(KeyvEvents.STAT_ERROR, key);
+			await this.hookWithDeprecated(hooks.after, { key, value: undefined });
+			return undefined;
+		}
+
+		const [data] = await this.decodeReadRows<Value>([key], [rawData]);
+
+		if (data === undefined) {
+			await this.hookWithDeprecated(hooks.after, { key, value: undefined });
+			this.emitTelemetry(KeyvEvents.STAT_MISS, key);
+			return undefined;
+		}
+
+		if (hooks.telemetryBeforeAfter) {
+			this.emitTelemetry(KeyvEvents.STAT_HIT, key);
+			await this.hookWithDeprecated(hooks.after, { key, value: data });
+		} else {
+			await this.hookWithDeprecated(hooks.after, { key, value: data });
+			this.emitTelemetry(KeyvEvents.STAT_HIT, key);
+		}
+
+		return toResult(data);
+	}
+
+	/**
+	 * Runs the shared batch read pipeline for {@link getMany} and {@link getManyRaw}: clean the
+	 * keys, drop empty ones, fire the before hook, read the store, decode, check expiry, and
+	 * report telemetry and hooks. The after hook receives the same array the caller receives, so
+	 * changes made in the hook change the returned result. Raw and ordinary reads keep their own
+	 * order: raw reads emit telemetry before the after hook, ordinary reads fire it afterwards.
+	 * @param keys - The keys passed by the caller.
+	 * @param hooks - The before and after hooks and the telemetry order for this read.
+	 * @param toResults - Maps decoded envelopes to the values or raw envelopes returned to callers.
+	 * @returns One result per key, in the same order, with the empty-key fallback for empty keys.
+	 */
+	private async readBatch<Value, Result>(
+		keys: string[],
+		hooks: ReadHooks,
+		toResults: (rows: Array<KeyvValue<Value> | undefined>) => Array<Result | undefined>,
+	): Promise<Array<Result | undefined>> {
+		keys = this._sanitize.enabled ? this._sanitize.cleanKeys(keys) : keys;
+		return this.skipEmptyKeys<string, Result | undefined>(keys, undefined, async (keys) => {
+			await this.hookWithDeprecated(hooks.before, { keys });
+
+			let rawData: Array<KeyvStorageGetResult<Value | undefined>>;
+			try {
+				rawData = await this.storeGetMany<Value>(keys);
+			} catch (error) {
+				this.emit(KeyvEvents.ERROR, error);
+				this.emitTelemetry(KeyvEvents.STAT_ERROR, keys);
+				const failed: Array<Result | undefined> = keys.map(() => undefined);
+				await this.hookWithDeprecated(hooks.after, failed);
+				return failed;
+			}
+
+			const rows = await this.decodeReadRows<Value>(keys, rawData as unknown[]);
+			const result = toResults(rows);
+
+			if (hooks.telemetryBeforeAfter) {
+				this.emitReadTelemetry(keys, result);
+				await this.hookWithDeprecated(hooks.after, { keys, values: result });
+			} else {
+				await this.hookWithDeprecated(hooks.after, result);
+				this.emitReadTelemetry(keys, result);
+			}
+
+			return result;
+		});
 	}
 
 	/**
@@ -491,45 +637,9 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	 * keys, with `undefined` for keys that do not exist or are expired.
 	 */
 	public async getMany<Value = GenericValue>(keys: string[]): Promise<Array<Value | undefined>> {
-		keys = this._sanitize.enabled ? this._sanitize.cleanKeys(keys) : keys;
-		return this.skipEmptyKeys(keys, undefined, async (keys) => {
-			await this.hookWithDeprecated(KeyvHooks.BEFORE_GET_MANY, { keys });
-
-			let rawData: Array<KeyvStorageGetResult<Value | undefined>>;
-			try {
-				rawData = await this.storeGetMany<Value>(keys);
-			} catch (error) {
-				this.emit(KeyvEvents.ERROR, error);
-				this.emitTelemetry(KeyvEvents.STAT_ERROR, keys);
-				const failed: Array<Value | undefined> = keys.map(() => undefined);
-				await this.hookWithDeprecated(KeyvHooks.AFTER_GET_MANY, failed);
-				return failed;
-			}
-
-			let deserialized: Array<KeyvValue<Value> | undefined>;
-			if (this._checkExpired) {
-				deserialized = await this.decodeWithExpire<Value>(keys, rawData as unknown[]);
-			} else {
-				deserialized = await Promise.all(
-					(rawData as unknown[]).map(async (row) => this.decode<Value>(row)),
-				);
-			}
-
-			const result: Array<Value | undefined> = deserialized.map((row) =>
-				row !== undefined ? row.value : undefined,
-			);
-
-			await this.hookWithDeprecated(KeyvHooks.AFTER_GET_MANY, result);
-			for (let i = 0; i < result.length; i++) {
-				if (result[i] === undefined) {
-					this.emitTelemetry(KeyvEvents.STAT_MISS, keys[i]);
-				} else {
-					this.emitTelemetry(KeyvEvents.STAT_HIT, keys[i]);
-				}
-			}
-
-			return result as Array<Value | undefined>;
-		});
+		return this.readBatch<Value, Value>(keys, this.getManyHooksConfig(false), (rows) =>
+			rows.map((row) => (row !== undefined ? row.value : undefined)),
+		);
 	}
 
 	/**
@@ -539,46 +649,11 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	 * if the key does not exist or is expired.
 	 */
 	public async getRaw<Value = GenericValue>(key: string): Promise<KeyvStorageGetResult<Value>> {
-		key = this._sanitize.enabled ? this._sanitize.cleanKey(key) : key;
-		if (key === "") {
-			return undefined;
-		}
-
-		await this.hookWithDeprecated(KeyvHooks.BEFORE_GET_RAW, { key });
-		let rawData: KeyvStorageGetResult<Value>;
-		try {
-			rawData = await this._store.get<Value>(key);
-		} catch (error) {
-			this.emit(KeyvEvents.ERROR, error);
-			this.emitTelemetry(KeyvEvents.STAT_ERROR, key);
-			await this.hookWithDeprecated(KeyvHooks.AFTER_GET_RAW, { key, value: undefined });
-			return undefined;
-		}
-
-		let data: KeyvValue<Value> | undefined;
-		if (this._checkExpired) {
-			[data] = await this.decodeWithExpire<Value>(key, rawData);
-		} else {
-			data = await this.decode<Value>(rawData);
-		}
-
-		if (data === undefined) {
-			await this.hookWithDeprecated(KeyvHooks.AFTER_GET_RAW, {
-				key,
-				value: undefined,
-			});
-			this.emitTelemetry(KeyvEvents.STAT_MISS, key);
-			return undefined;
-		}
-
-		this.emitTelemetry(KeyvEvents.STAT_HIT, key);
-
-		await this.hookWithDeprecated(KeyvHooks.AFTER_GET_RAW, {
+		return this.readOne<Value, KeyvStorageGetResult<Value>>(
 			key,
-			value: data,
-		});
-
-		return data;
+			this.getHooksConfig(true),
+			(data) => data,
+		);
 	}
 
 	/**
@@ -589,56 +664,11 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 	public async getManyRaw<Value = GenericValue>(
 		keys: string[],
 	): Promise<Array<KeyvStorageGetResult<Value>>> {
-		/* v8 ignore next -- @preserve */
-		keys = this._sanitize.enabled ? this._sanitize.cleanKeys(keys) : keys;
-		return this.skipEmptyKeys(keys, undefined, async (keys) => {
-			await this.hookWithDeprecated(KeyvHooks.BEFORE_GET_MANY_RAW, { keys });
-
-			if (keys.length === 0) {
-				const result: Array<KeyvStorageGetResult<Value>> = [];
-				await this.hookWithDeprecated(KeyvHooks.AFTER_GET_MANY_RAW, {
-					keys,
-					values: result,
-				});
-				return result;
-			}
-
-			let rawData: Array<KeyvStorageGetResult<Value | undefined>>;
-			try {
-				rawData = await this.storeGetMany<Value>(keys);
-			} catch (error) {
-				this.emit(KeyvEvents.ERROR, error);
-				this.emitTelemetry(KeyvEvents.STAT_ERROR, keys);
-				const failed: Array<KeyvStorageGetResult<Value>> = keys.map(() => undefined);
-				await this.hookWithDeprecated(KeyvHooks.AFTER_GET_MANY_RAW, { keys, values: failed });
-				return failed;
-			}
-
-			let result: Array<KeyvValue<Value> | undefined>;
-			if (this._checkExpired) {
-				result = await this.decodeWithExpire<Value>(keys, rawData as unknown[]);
-			} else {
-				result = await Promise.all(
-					(rawData as unknown[]).map(async (row) => this.decode<Value>(row)),
-				);
-			}
-
-			// Add in hits and misses
-			for (let i = 0; i < result.length; i++) {
-				if (result[i] === undefined) {
-					this.emitTelemetry(KeyvEvents.STAT_MISS, keys[i]);
-				} else {
-					this.emitTelemetry(KeyvEvents.STAT_HIT, keys[i]);
-				}
-			}
-
-			// Trigger the after get many raw hook
-			await this.hookWithDeprecated(KeyvHooks.AFTER_GET_MANY_RAW, {
-				keys,
-				values: result,
-			});
-			return result as Array<KeyvStorageGetResult<Value>>;
-		});
+		return this.readBatch<Value, KeyvStorageGetResult<Value>>(
+			keys,
+			this.getManyHooksConfig(true),
+			(rows) => rows,
+		);
 	}
 
 	/**
